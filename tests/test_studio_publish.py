@@ -175,6 +175,25 @@ class StudioPublishTests(unittest.TestCase):
             state = asyncio.run(sp.login({"platform": "douyin", "account": "a1"}))
         self.assertIsNone(state["signed_in"])
 
+    def test_remote_qr_login_is_channels_only_and_needs_a_qr_file(self):
+        self.assertIsNotNone(sp.validate({"action": "login_qr", "platform": "channels", "account": "a"}))
+        self.assertIsNotNone(sp.validate({"action": "login_qr", "platform": "douyin", "account": "a", "qr_file": "/q"}))
+        self.assertIsNone(sp.validate({"action": "login_qr", "platform": "channels", "account": "a", "qr_file": "/q"}))
+
+        async def done(_job):
+            return {"signed_in": True, "message": "视频号后台已登录"}
+
+        with mock.patch.object(sp, "login_qr", done):
+            result = asyncio.run(sp.run({"action": "login_qr", "platform": "channels", "account": "a", "qr_file": "/q"}))
+        self.assertEqual(result["code"], "LOGGED_IN")
+
+    def test_qr_state_file_is_replaced_whole(self):
+        path = str(Path(self.tmp.name) / "qr.json")
+        sp._write_state(path, {"state": "qr", "qr": "data:image/png;base64,AA", "scanned": False})
+        state = json.loads(Path(path).read_text())
+        self.assertEqual((state["state"], state["scanned"]), ("qr", False))
+        self.assertIn("at", state)
+
     def test_x_posts_text_with_optional_images(self):
         seen = {}
 

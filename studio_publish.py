@@ -14,6 +14,8 @@ out but the reply did not (never a reason to repost).
 ``location`` (Douyin only) picks the 位置 entry whose name matches exactly; the result then carries
 ``location`` (the name chosen) or ``location_error``. A missing location never blocks the post.
     {"action": "login", "platform": "youtube", "account": "pets"}
+    {"action": "login_qr", "platform": "channels", "account": "a1", "qr_file": "/abs/qr.json"}
+      (视频号 only: off-screen login whose QR is written to qr_file for scanning from another screen)
 
 Result: {"ok": bool, "code": "PUBLISHED|PUBLISH_UNCONFIRMED|LOGIN_REQUIRED|VERIFY_REQUIRED|
 FAILED|BAD_REQUEST|LOGGED_IN", "message": str, "url": str|null}. ``PUBLISH_UNCONFIRMED`` means the
@@ -26,6 +28,7 @@ import json
 import os
 import re
 import sys
+import time
 from pathlib import Path
 
 PLATFORMS = ("douyin", "tiktok", "youtube", "instagram", "facebook", "x", "channels")
@@ -248,6 +251,69 @@ LOGIN_CHECKS = {
 }
 
 
+QR_LOGIN_SECONDS = 600
+
+
+def _write_state(path: str, state: dict) -> None:
+    tmp = f"{path}.tmp"
+    with open(tmp, "w") as f:
+        json.dump({**state, "at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())}, f)
+    os.replace(tmp, path)
+
+
+async def login_qr(job: dict) -> dict:
+    """视频号 login from another screen (owner 2026-11-23): the profile opens off-screen on the login
+    page and its QR is written to ``qr_file`` as {"state": "qr", "qr": data URL, "scanned": bool}
+    until the owner scans it (jobboard shows it). Expired codes are refreshed on the page. Ends
+    with {"state": "authenticated"} or {"state": "expired"} after ten minutes, then the usual check.
+    """
+    from utils.profile_browser import async_playwright
+    from uploader.tencent_uploader import main as tencent
+
+    qr_file = job["qr_file"]
+    os.environ["SAU_HIDE_WINDOW"] = "1"
+    _write_state(qr_file, {"state": "starting"})
+    signed_in = False
+    async with async_playwright() as playwright:
+        browser = await playwright.chromium.launch()
+        try:
+            context = await browser.new_context(storage_state=str(account_file(job["platform"], job["account"])))
+            page = context.pages[0] if context.pages else await context.new_page()
+            await page.goto(tencent.TENCENT_HOME_URL, timeout=60000, wait_until="domcontentloaded")
+            try:
+                await page.wait_for_url("**/login.html**", timeout=8000)
+            except Exception:
+                signed_in = not any("qrconnect" in f.url for f in page.frames)
+            shown, issued = None, None
+            deadline = time.monotonic() + QR_LOGIN_SECONDS
+            while not signed_in and time.monotonic() < deadline:
+                if "login.html" not in page.url and await tencent._is_tencent_login_completed(page):
+                    signed_in = True
+                    break
+                if await tencent._is_tencent_qrcode_expired(page):
+                    await tencent._refresh_tencent_qrcode(page)
+                    await asyncio.sleep(1)
+                    shown = None
+                if shown is None:
+                    try:
+                        shown = await tencent._extract_tencent_qrcode_src(page)
+                        issued = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+                    except Exception:
+                        shown = None
+                scanned = await tencent._is_tencent_qrcode_scanned(page)
+                if shown:
+                    _write_state(qr_file, {"state": "qr", "qr": shown, "scanned": scanned, "issued_at": issued})
+                await asyncio.sleep(3)
+        finally:
+            await browser.close()
+    if not signed_in:
+        _write_state(qr_file, {"state": "expired"})
+        return {"signed_in": False, "message": "十分钟内没有完成扫码"}
+    state = await check_channels(job)
+    _write_state(qr_file, {"state": "authenticated" if state["signed_in"] else "expired"})
+    return state
+
+
 def classify(error: BaseException) -> str:
     name, text = type(error).__name__, str(error)
     if name == "VerificationRequired" or "Verify it" in text:
@@ -266,6 +332,8 @@ def validate(job: dict) -> str | None:
         return f"platform must be one of {', '.join(PLATFORMS)}"
     if not isinstance(job.get("account"), str) or not job["account"].strip():
         return "account is required"
+    if job.get("action") == "login_qr" and (job.get("platform") != "channels" or not job.get("qr_file")):
+        return "login_qr needs platform channels and qr_file"
     if job.get("action", "publish") == "publish":
         if job["platform"] == "x":
             media = list(job.get("images") or []) + ([job["video"]] if job.get("video") else [])
@@ -286,8 +354,8 @@ async def run(job: dict) -> dict:
         return {"ok": False, "code": "BAD_REQUEST", "message": problem, "url": None}
     action = job.get("action", "publish")
     try:
-        if action == "login":
-            state = await login(job)
+        if action in ("login", "login_qr"):
+            state = await (login_qr(job) if action == "login_qr" else login(job))
             if state["signed_in"] is False:
                 return {"ok": False, "code": "LOGIN_REQUIRED", "message": state["message"], "url": None}
             return {"ok": True, "code": "LOGGED_IN", "message": state["message"], "url": None}
