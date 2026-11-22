@@ -249,6 +249,12 @@ class TiktokVideo(object):
         await self.change_language(page)
         await page.goto("https://www.tiktok.com/tiktokstudio/upload")
         tiktok_logger.info(f'[+]Uploading-------{self.title}.mp4')
+        # fork: signed out, TikTok Studio redirects to /login; say so before the exact-URL wait
+        # times out (a timeout reads as "maybe published" and the video would never be retried).
+        await page.wait_for_timeout(3000)
+        if "/login" in page.url:
+            await browser.close()
+            raise RuntimeError("TikTok 登录态失效（被跳转到登录页），请重新登录后再发布")
 
         await page.wait_for_url("https://www.tiktok.com/tiktokstudio/upload", timeout=10000)
 

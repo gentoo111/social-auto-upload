@@ -121,6 +121,60 @@ class StudioPublishTests(unittest.TestCase):
         self.assertEqual(result["code"], "LOGGED_IN")
         self.assertIn("channels", sp.LOGIN_CHECKS)
 
+    def test_every_published_platform_has_a_login_check(self):
+        self.assertEqual(set(sp.LOGIN_CHECKS), {"channels", "douyin", "tiktok", "youtube", "instagram", "facebook", "x"})
+
+    def test_login_checks_read_the_login_redirect(self):
+        class Page:
+            def __init__(self, url, texts=()):
+                self.url, self.texts = url, texts
+
+            def get_by_text(self, text):
+                page = self
+
+                class L:
+                    async def count(self):
+                        return int(text in page.texts)
+                return L()
+
+        run = asyncio.run
+        self.assertFalse(run(sp._douyin_out(Page("https://creator.douyin.com/creator-micro/content/upload"))))
+        self.assertTrue(run(sp._douyin_out(Page("https://creator.douyin.com/creator-micro/content/upload", ("扫码登录",)))))
+        self.assertTrue(run(sp._douyin_out(Page("https://creator.douyin.com/"))))
+        self.assertTrue(run(sp._tiktok_out(Page("https://www.tiktok.com/login?redirect_url=x"))))
+        self.assertFalse(run(sp._tiktok_out(Page("https://www.tiktok.com/tiktokstudio/upload?lang=en"))))
+        self.assertTrue(run(sp._youtube_out(Page("https://accounts.google.com/v3/signin/identifier"))))
+        self.assertFalse(run(sp._youtube_out(Page("https://studio.youtube.com/channel/UC1"))))
+        self.assertTrue(run(sp._x_out(Page("https://x.com/i/flow/login"))))
+        self.assertFalse(run(sp._x_out(Page("https://x.com/home"))))
+
+    def test_a_failed_login_check_is_not_taken_as_signed_out(self):
+        async def closed(*_a, **_k):
+            return None
+
+        async def broken(_job):
+            raise TimeoutError("page did not load")
+
+        class Ctx:
+            pages = [object()]
+
+            def on(self, *_a):
+                pass
+
+        with mock.patch.dict(sp.LOGIN_CHECKS, {"douyin": broken}), \
+                mock.patch("utils.profile_browser.async_playwright") as pw:
+            ctx = Ctx()
+            ctx.pages = []
+            browser = mock.AsyncMock()
+            browser.new_context.return_value = ctx
+            manager = mock.AsyncMock()
+            manager.__aenter__.return_value.chromium.launch = mock.AsyncMock(return_value=browser)
+            pw.return_value = manager
+            page = mock.AsyncMock()
+            ctx.new_page = mock.AsyncMock(return_value=page)
+            state = asyncio.run(sp.login({"platform": "douyin", "account": "a1"}))
+        self.assertIsNone(state["signed_in"])
+
     def test_x_posts_text_with_optional_images(self):
         seen = {}
 

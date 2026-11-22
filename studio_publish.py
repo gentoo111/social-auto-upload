@@ -144,7 +144,75 @@ async def login(job: dict) -> dict:
     if not check:
         return {"signed_in": None, "message": "login window closed (no login check for this platform)"}
     os.environ["SAU_HIDE_WINDOW"] = "1"
-    return await check(job)
+    try:
+        return await check(job)
+    except Exception as error:  # noqa: BLE001 — a failed look is not proof of a lost login
+        return {"signed_in": None, "message": f"登录核对没有完成（{type(error).__name__}），按原样恢复队列"}
+
+
+async def _open_checked(job: dict, url: str, settle_ms: int = 3000):
+    """Open the account's profile off-screen on `url`; returns (playwright manager, browser, page)."""
+    from utils.profile_browser import async_playwright
+
+    manager = async_playwright()
+    playwright = await manager.__aenter__()
+    browser = await playwright.chromium.launch()
+    try:
+        context = await browser.new_context(storage_state=str(account_file(job["platform"], job["account"])))
+        page = context.pages[0] if context.pages else await context.new_page()
+        await page.goto(url, timeout=90000, wait_until="domcontentloaded")
+        await page.wait_for_timeout(settle_ms)
+        return manager, browser, page
+    except BaseException:
+        await browser.close()
+        await manager.__aexit__(None, None, None)
+        raise
+
+
+async def _url_check(job: dict, url: str, logged_out, name: str, settle_ms: int = 3000) -> dict:
+    manager, browser, page = await _open_checked(job, url, settle_ms)
+    try:
+        if await logged_out(page):
+            return {"signed_in": False, "message": f"{name}仍显示登录页，登录没有生效"}
+        return {"signed_in": True, "message": f"{name}后台已登录"}
+    finally:
+        await browser.close()
+        await manager.__aexit__(None, None, None)
+
+
+async def _douyin_out(page) -> bool:
+    # Same test as the uploader's cookie_auth: the upload page stays and shows no login form.
+    form = await page.get_by_text("手机号登录").count() or await page.get_by_text("扫码登录").count()
+    return "content/upload" not in page.url or bool(form)
+
+
+async def _tiktok_out(page) -> bool:
+    return "/login" in page.url
+
+
+async def _youtube_out(page) -> bool:
+    return "accounts.google.com" in page.url or "signin" in page.url.lower()
+
+
+async def _instagram_out(page) -> bool:
+    from uploader.meta_uploader.insgraph_uploader.main import _is_instagram_logged_out
+
+    return await _is_instagram_logged_out(page)
+
+
+async def _facebook_out(page) -> bool:
+    from uploader.meta_uploader.facebook_page_uploader.main import _is_business_logged_out
+
+    await page.locator("body").wait_for(state="visible", timeout=30000)
+    return await _is_business_logged_out(page)
+
+
+async def _x_out(page) -> bool:
+    return bool(re.search(r"/(i/flow/)?login|/logout", page.url))
+
+
+def _check(url: str, logged_out, name: str, settle_ms: int = 3000):
+    return lambda job: _url_check(job, url, logged_out, name, settle_ms)
 
 
 async def check_channels(job: dict) -> dict:
@@ -169,7 +237,15 @@ async def check_channels(job: dict) -> dict:
             await browser.close()
 
 
-LOGIN_CHECKS = {"channels": check_channels}
+LOGIN_CHECKS = {
+    "channels": check_channels,
+    "douyin": _check("https://creator.douyin.com/creator-micro/content/upload", _douyin_out, "抖音"),
+    "tiktok": _check("https://www.tiktok.com/tiktokstudio/upload?lang=en", _tiktok_out, "TikTok", 5000),
+    "youtube": _check("https://studio.youtube.com/", _youtube_out, "YouTube"),
+    "instagram": _check("https://www.instagram.com/", _instagram_out, "Instagram", 1000),
+    "facebook": _check("https://business.facebook.com/latest/composer/", _facebook_out, "Facebook", 1000),
+    "x": _check("https://x.com/home", _x_out, "X"),
+}
 
 
 def classify(error: BaseException) -> str:
