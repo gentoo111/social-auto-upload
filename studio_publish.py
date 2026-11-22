@@ -122,7 +122,10 @@ async def login(job: dict) -> dict:
     """Open the account's profile on the platform; done when the owner closes its windows.
 
     On macOS closing the last window leaves Chrome running, so the run also ends once no page is
-    left open, then closes the browser itself so the profile is written and unlocked.
+    left open, then closes the browser itself so the profile is written and unlocked. Closing the
+    window is not proof of a login (2026-11-23: 视频号 still showed its login page and every waiting
+    video then failed), so platforms with a check open the profile again, off-screen, and look.
+    Returns {"signed_in": True|False|None, "message": str}; None means the platform has no check.
     """
     from utils.profile_browser import async_playwright
 
@@ -137,7 +140,36 @@ async def login(job: dict) -> dict:
             await asyncio.sleep(1)
         if not closed.is_set():
             await browser.close()
-    return {"url": None}
+    check = LOGIN_CHECKS.get(job["platform"])
+    if not check:
+        return {"signed_in": None, "message": "login window closed (no login check for this platform)"}
+    os.environ["SAU_HIDE_WINDOW"] = "1"
+    return await check(job)
+
+
+async def check_channels(job: dict) -> dict:
+    """视频号: the same test the uploader uses before publishing (redirect to login.html)."""
+    from utils.profile_browser import async_playwright
+
+    async with async_playwright() as playwright:
+        browser = await playwright.chromium.launch()
+        try:
+            context = await browser.new_context(storage_state=str(account_file(job["platform"], job["account"])))
+            page = context.pages[0] if context.pages else await context.new_page()
+            await page.goto("https://channels.weixin.qq.com/platform", timeout=60000, wait_until="domcontentloaded")
+            try:
+                await page.wait_for_url("**/login.html**", timeout=8000)
+                return {"signed_in": False, "message": "视频号仍跳转到登录页，扫码没有生效"}
+            except Exception:
+                pass
+            if any("open.weixin.qq.com/connect/qrconnect" in f.url for f in page.frames):
+                return {"signed_in": False, "message": "视频号页面仍显示扫码登录框，扫码没有生效"}
+            return {"signed_in": True, "message": "视频号后台已登录"}
+        finally:
+            await browser.close()
+
+
+LOGIN_CHECKS = {"channels": check_channels}
 
 
 def classify(error: BaseException) -> str:
@@ -179,8 +211,10 @@ async def run(job: dict) -> dict:
     action = job.get("action", "publish")
     try:
         if action == "login":
-            await login(job)
-            return {"ok": True, "code": "LOGGED_IN", "message": "login window closed", "url": None}
+            state = await login(job)
+            if state["signed_in"] is False:
+                return {"ok": False, "code": "LOGIN_REQUIRED", "message": state["message"], "url": None}
+            return {"ok": True, "code": "LOGGED_IN", "message": state["message"], "url": None}
         # Publishing needs no one at the screen: keep its Chrome out of the way (login stays visible).
         os.environ["SAU_HIDE_WINDOW"] = "1"
         result = await asyncio.wait_for(publish(job), timeout=float(job.get("timeout_s") or 1800))

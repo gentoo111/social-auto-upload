@@ -96,6 +96,31 @@ class StudioPublishTests(unittest.TestCase):
         self.assertEqual(sp.classify(RuntimeError("视频号 cookie 已失效（被跳转到登录页），请重新扫码登录后再发布")),
                          "LOGIN_REQUIRED")
 
+    def test_login_reports_whether_the_platform_is_really_signed_in(self):
+        job = {"action": "login", "platform": "channels", "account": "a1"}
+
+        async def window_closed(_job):
+            return {"signed_in": False, "message": "视频号仍跳转到登录页，扫码没有生效"}
+
+        with mock.patch.object(sp, "login", window_closed):
+            result = asyncio.run(sp.run(job))
+        self.assertEqual((result["ok"], result["code"]), (False, "LOGIN_REQUIRED"))
+
+        async def signed_in(_job):
+            return {"signed_in": True, "message": "视频号后台已登录"}
+
+        with mock.patch.object(sp, "login", signed_in):
+            result = asyncio.run(sp.run(job))
+        self.assertEqual((result["ok"], result["code"]), (True, "LOGGED_IN"))
+
+        async def unchecked(_job):
+            return {"signed_in": None, "message": "login window closed (no login check for this platform)"}
+
+        with mock.patch.object(sp, "login", unchecked):
+            result = asyncio.run(sp.run(dict(job, platform="youtube")))
+        self.assertEqual(result["code"], "LOGGED_IN")
+        self.assertIn("channels", sp.LOGIN_CHECKS)
+
     def test_x_posts_text_with_optional_images(self):
         seen = {}
 
