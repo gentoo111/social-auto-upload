@@ -67,6 +67,18 @@ class ProfileBrowserTests(unittest.TestCase):
             asyncio.run(app.validate_base_args())
         auth.assert_awaited_once_with("/nope/douyin_宠物.json")
 
+    def test_tencent_login_uses_the_account_profile(self):
+        from uploader.tencent_uploader.main import _login_context_options
+
+        with mock.patch.dict(os.environ, {"SAU_PROFILE_ROOT": "/tmp/profiles"}):
+            self.assertEqual(
+                _login_context_options("/tmp/profiles/channels_a1.json"),
+                {"storage_state": "/tmp/profiles/channels_a1.json"},
+            )
+
+        with mock.patch.dict(os.environ, {}, clear=True):
+            self.assertEqual(_login_context_options("/tmp/channels_a1.json"), {})
+
 
 if __name__ == "__main__":
     unittest.main()
