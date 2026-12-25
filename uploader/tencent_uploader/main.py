@@ -26,6 +26,7 @@ TENCENT_UPLOAD_URL = "https://channels.weixin.qq.com/platform/post/create"
 TENCENT_MANAGE_URL = "https://channels.weixin.qq.com/platform/post/list"
 TENCENT_PUBLISH_STRATEGY_IMMEDIATE = "immediate"
 TENCENT_PUBLISH_STRATEGY_SCHEDULED = "scheduled"
+TENCENT_LOGIN_SETTLE_SECONDS = 5
 
 
 def _msg(emoji: str, text: str) -> str:
@@ -77,6 +78,11 @@ def _build_launch_kwargs(headless: bool) -> dict:
     else:
         launch_kwargs["channel"] = "chrome"
     return launch_kwargs
+
+
+def _login_context_options(account_file: str) -> dict:
+    """Bind a profile-backed login to the same account profile used for publishing."""
+    return {"storage_state": account_file} if profile_browser.enabled() else {}
 
 
 def _get_qrcode_utils():
@@ -355,6 +361,9 @@ async def _wait_for_tencent_login(
     scanned_logged = False
     for _ in range(max_checks):
         if await _is_tencent_login_completed(page):
+            await asyncio.sleep(TENCENT_LOGIN_SETTLE_SECONDS)
+            if not await _is_tencent_login_completed(page):
+                continue
             tencent_logger.info(_msg("🥳", f"扫码成功，已经跳转到登录后页面: {page.url}"))
             return _build_login_result(True, "success", "视频号扫码登录成功", account_file, qrcode_info, page.url)
 
@@ -394,7 +403,7 @@ async def tencent_cookie_gen(
 
     async with async_playwright() as playwright:
         browser = await playwright.chromium.launch(**_build_launch_kwargs(headless=headless))
-        context = await browser.new_context()
+        context = await browser.new_context(**_login_context_options(account_file))
         qrcode_path = None
         result = _build_login_result(False, "failed", "视频号登录失败", account_file)
         try:

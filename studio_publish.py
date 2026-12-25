@@ -288,8 +288,10 @@ async def login_qr(job: dict) -> dict:
             deadline = time.monotonic() + QR_LOGIN_SECONDS
             while not signed_in and time.monotonic() < deadline:
                 if "login.html" not in page.url and await tencent._is_tencent_login_completed(page):
-                    signed_in = True
-                    break
+                    await asyncio.sleep(tencent.TENCENT_LOGIN_SETTLE_SECONDS)
+                    signed_in = await tencent._is_tencent_login_completed(page)
+                    if signed_in:
+                        break
                 if await tencent._is_tencent_qrcode_expired(page):
                     await tencent._refresh_tencent_qrcode(page)
                     await asyncio.sleep(1)
