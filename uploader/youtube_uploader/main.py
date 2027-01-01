@@ -12,7 +12,9 @@ Login is interactive (Google account, no QR code): the browser opens, the user s
 the storage_state is saved. Reuse it afterwards for fully unattended uploads.
 """
 import asyncio
+import math
 import re
+import time
 from pathlib import Path
 
 from patchright.async_api import Page, Playwright
@@ -167,10 +169,10 @@ PRECHECKS_PUBLISH = (
 )
 
 
-async def _video_id(page: Page) -> str:
+async def _video_id(page: Page, scope: str = "ytcp-uploads-dialog") -> str:
     """The new video's id from the upload dialog's "Video link" (youtube.com/shorts/<id>)."""
     try:
-        for href in await page.locator("ytcp-uploads-dialog a[href*='youtu']").evaluate_all(
+        for href in await page.locator(f"{scope} a[href*='youtu']").evaluate_all(
                 "els => els.map(e => e.href)"):
             m = re.search(r"(?:shorts/|youtu\.be/|[?&]v=)([\w-]{11})", href or "")
             if m:
@@ -180,7 +182,7 @@ async def _video_id(page: Page) -> str:
     return ""
 
 
-async def _studio_visibility(page: Page, video_id: str) -> str:
+async def _studio_visibility(page: Page, video_id: str, tab: str = "short", rounds: int = 4) -> str:
     """Read the video's visibility from the Studio content list, the page the owner checks.
 
     11-02..11-08: twelve Shorts went Public while no share dialog was seen, so the dialog alone
@@ -196,8 +198,8 @@ async def _studio_visibility(page: Page, video_id: str) -> str:
             m = re.search(r"/channel/([\w-]+)", check.url)
         if not m:
             return ""
-        for _ in range(4):
-            await check.goto(f"https://studio.youtube.com/channel/{m.group(1)}/videos/short",
+        for _ in range(rounds):
+            await check.goto(f"https://studio.youtube.com/channel/{m.group(1)}/videos/{tab}",
                              wait_until="domcontentloaded")
             await check.wait_for_timeout(6000)
             vis = await check.evaluate(
@@ -213,6 +215,22 @@ async def _studio_visibility(page: Page, video_id: str) -> str:
     finally:
         await check.close()
     return ""
+
+
+async def _wait_visibility(page: Page, video_id: str, wanted: str, timeout_s: float) -> str:
+    """Regular videos: look at Studio's list until the video shows `wanted`; returns the last value seen.
+
+    YouTube decides itself what is a Short (a square clip can be one), so both tabs are read."""
+    deadline, seen = time.monotonic() + timeout_s, ""
+    while True:
+        for tab in ("upload", "short"):
+            found = await _studio_visibility(page, video_id, tab, rounds=1)
+            if found:
+                seen = found
+                break
+        if seen.lower() == wanted.lower() or time.monotonic() >= deadline:
+            return seen
+        await page.wait_for_timeout(30000)
 
 
 async def _confirm_published(page: Page, timeout_ms: int = 90000) -> bool:
@@ -257,8 +275,16 @@ async def _wait_upload_complete(page: Page, max_polls: int = 360) -> bool:
                 youtube_logger.info(_msg("⏳", f"上传中: {txt[:40]}"))
                 last = txt
         await page.wait_for_timeout(5000)
-    youtube_logger.warning(_msg("⚠️", "等上传超时(30min)，仍尝试发布"))
+    youtube_logger.warning(_msg("⚠️", f"等上传超时({max_polls * 5 // 60}min)"))
     return False
+
+
+class PublishUnconfirmed(RuntimeError):
+    """Publish was pressed but the video was not seen public; carries its link for the manual check."""
+
+    def __init__(self, message: str, url: str = ""):
+        super().__init__(f"{message}：未确认，不要重发，请到 YouTube Studio 核对")
+        self.url = url
 
 
 class VerificationRequired(RuntimeError):
@@ -305,7 +331,8 @@ class YouTubeVideo(BaseVideoUploader):
     def __init__(self, title, file_path, tags, account_file, *,
                  description="", thumbnail_path=None, playlist=None,
                  visibility="public", debug=DEBUG_MODE, headless=False,
-                 altered_content=False):
+                 altered_content=False, regular=False,
+                 upload_timeout_s=1800, process_timeout_s=900):
         self.title = title
         self.file_path = str(file_path)
         self.tags = tags or []
@@ -319,7 +346,31 @@ class YouTubeVideo(BaseVideoUploader):
         # Fork: answer "Altered content" with Yes (realistic AI-generated footage), and fail
         # instead of publishing when it cannot be confirmed.
         self.altered_content = altered_content
+        # Fork: a regular video (not a Short) waits as long as its size and length need, goes out
+        # only after the whole file is up, and counts as published once Studio's list says so.
+        self.regular = regular
+        self.upload_timeout_s = upload_timeout_s
+        self.process_timeout_s = process_timeout_s
         self.video_url = ""
+
+    async def _confirm_regular(self, page: Page, video_id: str) -> str:
+        """After Publish on a regular video: its watch link once the list shows the visibility."""
+        url = ""
+        try:
+            dialog = await _confirm_published(page, 120000)
+            video_id = video_id or await _video_id(page, "ytcp-video-share-dialog")
+            if not video_id:
+                raise PublishUnconfirmed("已点 YouTube 发布，但没拿到视频链接")
+            url = f"https://www.youtube.com/watch?v={video_id}"
+            actual = await _wait_visibility(page, video_id, self.visibility, self.process_timeout_s)
+        except PublishUnconfirmed:
+            raise
+        except Exception as exc:  # Publish was pressed: whatever broke, the video may be out
+            raise PublishUnconfirmed(f"已点 YouTube 发布，核对时出错（{type(exc).__name__}）", url) from exc
+        youtube_logger.info(_msg("🔎", f"Studio 列表核对 {video_id}: {actual or '未找到'}（弹窗 {dialog}）"))
+        if actual.lower() != self.visibility.lower():
+            raise PublishUnconfirmed(f"已点 YouTube 发布，但 Studio 列表显示为 {actual or '未找到'}（视频 {video_id}）", url)
+        return url
 
     async def _declare_altered_content(self, page: Page) -> None:
         yes = page.locator("tp-yt-paper-radio-button[name='VIDEO_HAS_ALTERED_CONTENT_YES']").first
@@ -460,7 +511,12 @@ class YouTubeVideo(BaseVideoUploader):
         # 10.5) 关键：等上传真正传完再发布。浏览器上传靠窗口开着传，
         #       传到一半就点发布+关浏览器 = 上传被掐断卡在中途（如 76%）。
         youtube_logger.info(_msg("📤", "等待上传完成（传完才发布）…"))
-        await _wait_upload_complete(page)
+        if self.regular:
+            if not await _wait_upload_complete(page, math.ceil(self.upload_timeout_s / 5)):
+                await browser.close()
+                raise RuntimeError(f"YouTube 上传在 {math.ceil(self.upload_timeout_s / 60)} 分钟内没有传完，未发布")
+        else:
+            await _wait_upload_complete(page)
 
         await _assert_no_verification(page)
         video_id = await _video_id(page)
@@ -469,7 +525,8 @@ class YouTubeVideo(BaseVideoUploader):
         if not await _click_if_present(page, "#done-button", 15000):
             await browser.close()
             raise RuntimeError("未找到 YouTube 发布按钮（上传可能未完成），未发布")
-        confirmed = await _confirm_published(page, 45000)
+        regular_url = await self._confirm_regular(page, video_id) if self.regular else ""
+        confirmed = bool(regular_url) or await _confirm_published(page, 45000)
         if not confirmed:
             # 没看到弹窗不代表没发：以 Studio 内容列表里的实际可见性为准
             actual = await _studio_visibility(page, video_id)
@@ -484,7 +541,7 @@ class YouTubeVideo(BaseVideoUploader):
             raise RuntimeError("已点 YouTube 发布但没看到发布确认，视频可能停在草稿：未确认，不要重发，请到 YouTube Studio 核对")
         else:
             await page.wait_for_timeout(1500)
-            video_url = f"https://youtube.com/shorts/{video_id}" if video_id else ""
+            video_url = regular_url or (f"https://youtube.com/shorts/{video_id}" if video_id else "")
             try:
                 link = page.locator("a[href*='youtu.be'], a[href*='watch?v=']").first
                 if not video_url and await link.count():

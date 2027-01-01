@@ -13,6 +13,9 @@ minutes later; the result then also carries ``reply_url``, or ``reply_error`` wh
 out but the reply did not (never a reason to repost).
 ``location`` (Douyin only) picks the 位置 entry whose name matches exactly; the result then carries
 ``location`` (the name chosen) or ``location_error``. A missing location never blocks the post.
+``youtube_kind`` (YouTube only): "video" publishes a regular video instead of a Short. It waits
+``upload_timeout_s`` for the whole file and ``process_timeout_s`` for Studio's list to show it with
+the chosen visibility, and returns a watch?v= link (also on PUBLISH_UNCONFIRMED when known).
     {"action": "login", "platform": "youtube", "account": "pets"}
     {"action": "login_qr", "platform": "channels", "account": "a1", "qr_file": "/abs/qr.json"}
       (视频号 only: off-screen login whose QR is written to qr_file for scanning from another screen)
@@ -55,6 +58,14 @@ def caption(job: dict) -> str:
     return "\n".join(part for part in (job.get("title", "").strip(), job.get("description", "").strip()) if part)
 
 
+def _youtube_regular(job: dict) -> dict:
+    """Uploader options of a regular YouTube video; a Short (the default) takes none."""
+    if job.get("youtube_kind") != "video":
+        return {}
+    return {"regular": True, "upload_timeout_s": float(job.get("upload_timeout_s") or 1800),
+            "process_timeout_s": float(job.get("process_timeout_s") or 900)}
+
+
 async def publish(job: dict) -> dict:
     platform, file = job["platform"], account_file(job["platform"], job["account"])
     private, ai = job.get("visibility") == "private", bool(job.get("ai"))
@@ -80,7 +91,8 @@ async def publish(job: dict) -> dict:
         from uploader.youtube_uploader.main import YouTubeVideo
 
         app = YouTubeVideo(job["title"], video, tags, str(file), description=job.get("description", ""),
-                           visibility="private" if private else "public", altered_content=ai)
+                           visibility="private" if private else "public", altered_content=ai,
+                           **_youtube_regular(job))
         await app.main()
         return {"url": app.video_url or None}
     if platform == "instagram":
@@ -378,7 +390,7 @@ async def run(job: dict) -> dict:
         if isinstance(error, (KeyboardInterrupt, SystemExit)):
             raise
         return {"ok": False, "code": classify(error), "message": str(error)[:500] or type(error).__name__,
-                "url": None}
+                "url": getattr(error, "url", None) or None}
 
 
 def main() -> int:
